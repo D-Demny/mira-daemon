@@ -180,6 +180,8 @@ type AppPlayer struct {
 	// locally-served /web-api/me/playlists endpoint
 	playlistCountMu    sync.Mutex
 	playlistCountCache map[string]playlistCountEntry
+	// libraryRemintAt is the UnixNano of the last forced remint from a /library route
+	libraryRemintAt atomic.Int64
 }
 
 type resolvedTrackMeta struct {

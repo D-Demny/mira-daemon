@@ -889,6 +889,7 @@ func TestPlayerEndpoints_WrongMethodReturns405(t *testing.T) {
 		"/player/shuffle_context",
 		"/player/repeat_context",
 		"/player/repeat_track",
+		"/player/dj_signal",
 	} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
