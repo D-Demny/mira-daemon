@@ -1859,6 +1859,10 @@ func (p *AppPlayer) handleApiRequest(ctx context.Context, req ApiRequest) (any, 
 		}
 		return nil, p.sendDeviceCommand(ctx, targetId, targetName, connectCommand{Endpoint: "set_repeating_track", Value: val})
 
+	case ApiRequestTypeDjSignal:
+		// the receiving Spotify client acts on this and asks the backend for a new DJ set
+		return nil, p.sendActiveDeviceCommand(ctx, connectCommand{Endpoint: "signal", SignalId: "jump"})
+
 	case ApiRequestTypeGetVolume:
 		rs := p.state.remoteState
 		if rs == nil || rs.DeviceId == "" {
@@ -1983,6 +1987,14 @@ func (p *AppPlayer) handleApiRequest(ctx context.Context, req ApiRequest) (any, 
 		data, _ := req.Data.(ApiRequestDataCatalogPage)
 		return p.catalogPage(ctx, data)
 
+	case ApiRequestTypeLibraryPlaylists:
+		data, _ := req.Data.(ApiRequestDataLibraryPage)
+		return p.libraryPlaylists(ctx, data)
+
+	case ApiRequestTypeLibraryPlaylist:
+		data, _ := req.Data.(ApiRequestDataLibraryPage)
+		return p.libraryPlaylist(ctx, data)
+
 	case ApiRequestTypeAddToQueue:
 		uri, _ := req.Data.(string)
 		if uri == "" {
@@ -2020,6 +2032,7 @@ func (p *AppPlayer) handleApiRequest(ctx context.Context, req ApiRequest) (any, 
 // connectCommand is the JSON shape of a single Spotify Connect remote-control command
 type connectCommand struct {
 	Endpoint      string             `json:"endpoint"`
+	SignalId      string             `json:"signal_id,omitempty"`
 	Value         any                `json:"value,omitempty"`
 	Context       *connectContext    `json:"context,omitempty"`
 	Options       *connectOptions    `json:"options,omitempty"`

@@ -960,3 +960,29 @@ func TestOnPlayerReady_FiresOnTransitionAndImmediatelyWhenReady(t *testing.T) {
 		t.Fatalf("late subscriber not fired immediately: c=%d", c.Load())
 	}
 }
+
+func TestPlayerDjSignal_DispatchesWithoutBody(t *testing.T) {
+	t.Parallel()
+
+	srv, base := newTestApiServer(t)
+	srv.SetPlayerReady(true)
+	captured := drainOne(t, srv, nil, nil)
+
+	// momentary action, so the route must dispatch even with no request body
+	resp, err := testClient.Post(base+"/player/dj_signal", "application/json", nil)
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status: got %d want 200", resp.StatusCode)
+	}
+	req := <-captured
+	if got, want := req.Type, ApiRequestTypeDjSignal; got != want {
+		t.Errorf("Type: got %q want %q", got, want)
+	}
+	if req.Data != nil {
+		t.Errorf("Data: got %v want nil", req.Data)
+	}
+}
