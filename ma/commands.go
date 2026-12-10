@@ -327,3 +327,46 @@ func (c *Client) RecentlyPlayed(ctx context.Context, limit int, queueID string, 
 	}
 	return tracks, nil
 }
+
+// AddCurrentlyPlayingToFavorites sends
+// players/add_currently_playing_to_favorites: MA resolves the player's queue
+// current item into its library media item and marks it favorite, which
+// lands the track in the built-in "All favorited tracks" playlist
+// (verified against 2.10.7, controllers/players/controller.py). When no
+// current item resolves (idle player, radio-only entry) MA fails the
+// command - PlayerCommandFailed surfaces as a non-2xx APIError.
+func (c *Client) AddCurrentlyPlayingToFavorites(ctx context.Context, playerID string) error {
+	_, err := c.Call(ctx, "players/add_currently_playing_to_favorites", playerArgs(playerID))
+	return err
+}
+
+// ItemByURI calls music/item_by_uri: resolve a media URI to its media item,
+// preferring the library row. The favorites toggle uses it two ways: the
+// saved-state check (LibraryItem.Favorite is what the built-in "All
+// favorited tracks" playlist enumerates) and the library-id lookup for
+// removal. Unparseable or unknown URIs fail the command (non-2xx ->
+// APIError); the daemon decides how each caller degrades.
+func (c *Client) ItemByURI(ctx context.Context, uri string) (*LibraryItem, error) {
+	raw, err := c.Call(ctx, "music/item_by_uri", map[string]any{"uri": uri})
+	if err != nil {
+		return nil, err
+	}
+	var item LibraryItem
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return nil, fmt.Errorf("ma: decoding item_by_uri result for %q: %w", uri, err)
+	}
+	return &item, nil
+}
+
+// RemoveFavorite sends music/favorites/remove_item: clears the favorite flag
+// on a LIBRARY item. mediaType and libraryItemID are the item's media-type
+// string and library database id (both from ItemByURI); libraryItemID is
+// raw JSON because library ids arrive as numbers and provider ids as
+// strings, and the command accepts either shape.
+func (c *Client) RemoveFavorite(ctx context.Context, mediaType string, libraryItemID json.RawMessage) error {
+	_, err := c.Call(ctx, "music/favorites/remove_item", map[string]any{
+		"media_type":      mediaType,
+		"library_item_id": libraryItemID,
+	})
+	return err
+}

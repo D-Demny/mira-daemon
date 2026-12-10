@@ -2011,6 +2011,13 @@ func (p *AppPlayer) handleApiRequest(ctx context.Context, req ApiRequest) (any, 
 
 	case ApiRequestTypeGetSaved:
 		data, _ := req.Data.(ApiRequestDataSaved)
+		if p.maModeActive() {
+			// MA mode: favorites live in MA's library, resolved per uri;
+			// lookup failures degrade to "not saved" inside - the toggle
+			// must never 400 on MA track URIs (the spotify: prefix gate
+			// below did).
+			return map[string]any{"saved": p.maCheckTrackSaved(ctx, data.Uri)}, nil
+		}
 		saved, err := p.checkTrackSaved(ctx, data.Uri)
 		if err != nil {
 			return nil, err
@@ -2019,6 +2026,12 @@ func (p *AppPlayer) handleApiRequest(ctx context.Context, req ApiRequest) (any, 
 
 	case ApiRequestTypeSetSaved:
 		data, _ := req.Data.(ApiRequestDataSaved)
+		if p.maModeActive() {
+			if err := p.maSetTrackSaved(ctx, data.Uri, data.Saved); err != nil {
+				return nil, err
+			}
+			return map[string]any{"saved": data.Saved}, nil
+		}
 		if err := p.setTrackSaved(ctx, data.Uri, data.Saved); err != nil {
 			return nil, err
 		}

@@ -962,7 +962,7 @@ func (s *ConcreteApiServer) serveMaPreSession(w http.ResponseWriter, kind, itemI
 			s.log.Warnf("ma: pre-session playlist browse failed: %v", err)
 			return false
 		}
-		payload = map[string]any{"playlists": maApplyRecentPlaylistOrder(ctx, s.log, client, playlists)}
+		payload = map[string]any{"playlists": maPinFavoritesFirst(maApplyRecentPlaylistOrder(ctx, s.log, client, playlists))}
 	case "playlist-items":
 		items, err := client.PlaylistTracks(ctx, itemID)
 		if err != nil {

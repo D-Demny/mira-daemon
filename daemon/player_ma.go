@@ -1042,7 +1042,8 @@ func (p *AppPlayer) maListPlaylists(ctx context.Context) (any, error) {
 		// playlog call inside the same budget; a failure degrades to browse
 		// order).
 		p.maUpdatePlaylistCache(playlists)
-		return map[string]any{"playlists": maApplyRecentPlaylistOrder(pctx, p.app.log, p.maClientFor(cfg), playlists)}, nil
+		served := maPinFavoritesFirst(maApplyRecentPlaylistOrder(pctx, p.app.log, p.maClientFor(cfg), playlists))
+		return map[string]any{"playlists": served}, nil
 	}
 	if st := p.maStalePlaylists(); len(st) > 0 {
 		p.app.log.Warnf("ma: playlist browse failed (%v); serving the cached list from %s ago",
@@ -1104,14 +1105,92 @@ func (p *AppPlayer) maUpdatePlaylistCache(playlists []MaPlaylist) {
 
 // maStalePlaylists returns the last good list regardless of age (nil/empty
 // when none): serving a stale library beats an error card, but an empty list
-// must never masquerade as content (defect 4 contract).
+// must never masquerade as content (defect 4 contract). The built-in
+// "All favorited tracks" playlist is pinned first here too - the stale serve
+// path must match the fresh one (the cache itself stays in browse order).
 func (p *AppPlayer) maStalePlaylists() []MaPlaylist {
 	p.maPlaylistMu.Lock()
 	defer p.maPlaylistMu.Unlock()
 	if len(p.maPlaylistCache) == 0 {
 		return nil
 	}
-	return p.maPlaylistCache
+	return maPinFavoritesFirst(p.maPlaylistCache)
+}
+
+// maCheckTrackSaved answers GET /player/saved for MA mode: whether the track
+// behind uri is favorited in MA's library. music/item_by_uri resolves the
+// uri to its library item, and the item's favorite flag is exactly what MA's
+// built-in "All favorited tracks" playlist enumerates (verified against
+// 2.10.7: providers/builtin lists library tracks with favorite=True). ANY
+// failure - unreachable server, unparseable uri, unknown track - degrades to
+// false: the toggle must never 400 on MA track URIs (the old spotify:-prefix
+// gate did), the heart just stays unfilled.
+func (p *AppPlayer) maCheckTrackSaved(ctx context.Context, uri string) bool {
+	cfg, _ := p.maResolved()
+	if cfg == nil {
+		return false
+	}
+	pctx, cancel := context.WithTimeout(ctx, maControlTimeout)
+	defer cancel()
+	item, err := p.maClientFor(cfg).ItemByURI(pctx, uri)
+	if err != nil {
+		p.app.log.Debugf("ma: item_by_uri %q failed: %v - serving as not saved", uri, err)
+		return false
+	}
+	return item.Favorite
+}
+
+// maSetTrackSaved applies POST /player/saved for MA mode (the Spotify half
+// lives in setTrackSaved):
+//   - saved=true adds the CURRENTLY PLAYING track via
+//     players/add_currently_playing_to_favorites - MA resolves the queue's
+//     current item server-side (the same resolution its own webui uses) and
+//     lands it in the built-in "All favorited tracks" playlist.
+//   - saved=false removes via music/item_by_uri (uri -> library id) +
+//     music/favorites/remove_item; library operations need no player.
+//
+// Failures (no player selected for the add, MA unreachable, unresolvable
+// current item) return an error: the UI reverts the optimistic toggle and
+// toasts.
+func (p *AppPlayer) maSetTrackSaved(ctx context.Context, uri string, saved bool) error {
+	if !saved {
+		return p.maRemoveFavorite(ctx, uri)
+	}
+	client, playerID, err := p.maControlTarget(ctx)
+	if err != nil {
+		return err
+	}
+	pctx, cancel := context.WithTimeout(ctx, maControlTimeout)
+	defer cancel()
+	if err := client.AddCurrentlyPlayingToFavorites(pctx, playerID); err != nil {
+		p.app.log.Warnf("ma: add_currently_playing_to_favorites for player %q failed: %v", playerID, err)
+		return err
+	}
+	p.app.log.Infof("ma: added currently playing track to favorites on %q", playerID)
+	return nil
+}
+
+// maRemoveFavorite clears the favorite flag on the library item uri resolves
+// to (music/item_by_uri -> music/favorites/remove_item).
+func (p *AppPlayer) maRemoveFavorite(ctx context.Context, uri string) error {
+	cfg, _ := p.maResolved()
+	if cfg == nil {
+		return ErrBadRequest
+	}
+	pctx, cancel := context.WithTimeout(ctx, maControlTimeout)
+	defer cancel()
+	client := p.maClientFor(cfg)
+	item, err := client.ItemByURI(pctx, uri)
+	if err != nil {
+		p.app.log.Warnf("ma: item_by_uri %q failed: %v", uri, err)
+		return err
+	}
+	if err := client.RemoveFavorite(pctx, item.MediaType, item.ItemID); err != nil {
+		p.app.log.Warnf("ma: favorites remove for %q failed: %v", uri, err)
+		return err
+	}
+	p.app.log.Infof("ma: removed %s from favorites", uri)
+	return nil
 }
 
 // maPlaylistImage picks the UI-fetchable cover of a playlist browse entry:

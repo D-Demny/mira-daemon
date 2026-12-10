@@ -186,6 +186,21 @@ type ItemMetadata struct {
 	Images []MediaImage `json:"images"`
 }
 
+// LibraryItem is the subset of MA's MediaItem payload the favorites
+// round-trip consumes: ItemID is the LIBRARY database id when the item
+// lives in the library (a provider item id otherwise - music/item_by_uri
+// resolves the library row first, verified against 2.10.7), MediaType is
+// MA's media-type string, and Favorite is the library favorite flag - the
+// very flag MA's built-in "All favorited tracks" playlist enumerates
+// (providers/builtin lists library tracks with favorite=True in 2.10.7).
+// ItemID stays a raw JSON value: library ids arrive as numbers, provider
+// ids as strings, and music/favorites/remove_item accepts both.
+type LibraryItem struct {
+	ItemID    json.RawMessage `json:"item_id"`
+	MediaType string          `json:"media_type"`
+	Favorite  bool            `json:"favorite"`
+}
+
 // QueueItem is the subset of MA's QueueItem schema (player_queues/items, and
 // the current/next item snapshots of player_queues/get). For music items
 // Name is pre-composed as "Artist(s) - Title" with an optional trailing

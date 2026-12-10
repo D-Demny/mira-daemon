@@ -1711,6 +1711,283 @@ func TestMaListPlaylists_RecentOrder(t *testing.T) {
 	})
 }
 
+// TestMaPinFavoritesFirst pins the favorites-first contract: the built-in
+// "All favorited tracks" playlist moves to index 0 (position 1 in the UI
+// menu), every other entry keeps its relative order; a list without it (or
+// with it already first) is returned unchanged; the known built-in
+// library URI + item_id anchor even when the display name differs.
+func TestMaPinFavoritesFirst(t *testing.T) {
+	t.Parallel()
+
+	fav := MaPlaylist{ItemID: "1", Name: "All favorited tracks", URI: "library://playlist/1"}
+	a := MaPlaylist{ItemID: "70", Name: "A-list", URI: "library://playlist/70"}
+	b := MaPlaylist{ItemID: "26", Name: "B-dnb", URI: "library://playlist/26"}
+	c := MaPlaylist{ItemID: "61", Name: "257ers", URI: "library://playlist/61"}
+
+	t.Run("moves favorites from the middle to index 0, the rest keep their order", func(t *testing.T) {
+		in := []MaPlaylist{a, fav, b, c}
+		out := maPinFavoritesFirst(in)
+		wantIDs := []string{"1", "70", "26", "61"}
+		if len(out) != len(wantIDs) {
+			t.Fatalf("want order %v, got %+v", wantIDs, out)
+		}
+		for i, id := range wantIDs {
+			if out[i].ItemID != id {
+				t.Errorf("playlist[%d]: got %s want %s", i, out[i].ItemID, id)
+			}
+		}
+		// the pin serves a FRESH slice: callers hand it the warm-cache
+		// slice, which must stay in canonical browse order
+		if in[0].ItemID != "70" || in[1].ItemID != "1" {
+			t.Errorf("input slice was mutated: %+v", in)
+		}
+	})
+
+	t.Run("list without favorites is unchanged", func(t *testing.T) {
+		in := []MaPlaylist{a, b, c}
+		out := maPinFavoritesFirst(in)
+		if len(out) != 3 || out[0].ItemID != "70" || out[1].ItemID != "26" || out[2].ItemID != "61" {
+			t.Errorf("want unchanged browse order, got %+v", out)
+		}
+	})
+
+	t.Run("favorites already first is unchanged", func(t *testing.T) {
+		in := []MaPlaylist{fav, a, b}
+		out := maPinFavoritesFirst(in)
+		if len(out) != 3 || out[0].ItemID != "1" || out[1].ItemID != "70" || out[2].ItemID != "26" {
+			t.Errorf("want unchanged, got %+v", out)
+		}
+	})
+
+	t.Run("fallback anchor: known built-in uri + item_id when the name differs", func(t *testing.T) {
+		renamed := MaPlaylist{ItemID: "1", Name: "Lieblingstitel", URI: "library://playlist/1"}
+		in := []MaPlaylist{a, renamed, b}
+		out := maPinFavoritesFirst(in)
+		if len(out) != 3 || out[0].ItemID != "1" || out[1].ItemID != "70" || out[2].ItemID != "26" {
+			t.Errorf("uri/item_id anchor must pin even when the name differs: %+v", out)
+		}
+	})
+
+	t.Run("nil and empty lists are safe", func(t *testing.T) {
+		if out := maPinFavoritesFirst(nil); out != nil {
+			t.Errorf("nil in: got %+v", out)
+		}
+		if out := maPinFavoritesFirst([]MaPlaylist{}); len(out) != 0 {
+			t.Errorf("empty in: got %+v", out)
+		}
+	})
+}
+
+// TestMaListPlaylists_FavoritesPinned pins the SERVE-point wiring of the
+// pin: the built-in "All favorited tracks" playlist comes back at index 0
+// on both the fresh and the stale-while-error paths, while the warm cache
+// stays in canonical browse order (pin at serve time only).
+func TestMaListPlaylists_FavoritesPinned(t *testing.T) {
+	t.Parallel()
+
+	// browse order has favorites SECOND - the serve must reorder.
+	const browse = `[
+  {"item_id":"70","provider":"library","name":"A-list","uri":"library://playlist/70","media_type":"playlist"},
+  {"item_id":"1","provider":"library","name":"All favorited tracks","uri":"library://playlist/1","media_type":"playlist"},
+  {"item_id":"26","provider":"library","name":"B-dnb","uri":"library://playlist/26","media_type":"playlist"}
+]`
+	routes := map[string]string{
+		"music/browse@root":                          maTestBrowseRoot,
+		"music/browse@builtin://playlists":           "[]",
+		"music/browse@spotify--yofvZfhZ://playlists": browse,
+	}
+	srv, _ := newMaContentFakeServer(t, routes)
+	p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+
+	wantIDs := []string{"1", "70", "26"}
+	checkOrder := func(stage string, pl []MaPlaylist) {
+		t.Helper()
+		if len(pl) != len(wantIDs) {
+			t.Fatalf("%s: want order %v, got %+v", stage, wantIDs, pl)
+		}
+		for i, id := range wantIDs {
+			if pl[i].ItemID != id {
+				t.Errorf("%s: playlist[%d]: got %s want %s", stage, i, pl[i].ItemID, id)
+			}
+		}
+	}
+
+	fresh, err := p.maListPlaylists(context.Background())
+	if err != nil {
+		t.Fatalf("fresh fetch: %v", err)
+	}
+	checkOrder("fresh", playlistsFromPayload(t, fresh))
+
+	// the cache stays canonical: browse order, favorites NOT first
+	p.maPlaylistMu.Lock()
+	cacheIDs := make([]string, 0, len(p.maPlaylistCache))
+	for i := range p.maPlaylistCache {
+		cacheIDs = append(cacheIDs, p.maPlaylistCache[i].ItemID)
+	}
+	p.maPlaylistMu.Unlock()
+	if len(cacheIDs) != 3 || cacheIDs[0] != "70" || cacheIDs[1] != "1" || cacheIDs[2] != "26" {
+		t.Errorf("cache must stay in canonical browse order, got %v", cacheIDs)
+	}
+
+	// stale path: break every route; the served stale list is pinned too
+	for k := range routes {
+		delete(routes, k)
+	}
+	stale, err := p.maListPlaylists(context.Background())
+	if err != nil {
+		t.Fatalf("stale-while-error must not error: %v", err)
+	}
+	checkOrder("stale", playlistsFromPayload(t, stale))
+}
+
+// TestMaSavedToggle pins the MA-mode half of /player/saved - the "+"
+// button fix: GET resolves the track's favorite flag via music/item_by_uri
+// (MA track URIs must never 400), POST true adds the CURRENTLY PLAYING
+// track via players/add_currently_playing_to_favorites, POST false removes
+// via music/item_by_uri + music/favorites/remove_item. MA command failures
+// surface as errors (the UI reverts the optimistic toggle and toasts).
+func TestMaSavedToggle(t *testing.T) {
+	t.Parallel()
+
+	// the live shape of an MA-mode track uri: NOT spotify:-prefixed, so the
+	// old prefix gate 400ed every one of these.
+	const trackURI = "spotify--yofvZfhZ://track/4ml1Eq4wmcdfN0Q6pNEly7"
+
+	getSaved := func(p *AppPlayer) (any, error) {
+		return p.handleApiRequest(context.Background(), ApiRequest{
+			Type: ApiRequestTypeGetSaved,
+			Data: ApiRequestDataSaved{Uri: trackURI},
+		})
+	}
+	setSaved := func(p *AppPlayer, saved bool) (any, error) {
+		return p.handleApiRequest(context.Background(), ApiRequest{
+			Type: ApiRequestTypeSetSaved,
+			Data: ApiRequestDataSaved{Uri: trackURI, Saved: saved},
+		})
+	}
+
+	t.Run("GET reports the library favorite flag", func(t *testing.T) {
+		srv, last := newMaContentFakeServer(t, map[string]string{
+			"music/item_by_uri": `{"item_id":42,"provider":"library","name":"Glide","uri":"` + trackURI + `","media_type":"track","favorite":true}`,
+		})
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+
+		payload, err := getSaved(p)
+		if err != nil {
+			t.Fatalf("GET saved must not error on an MA track uri: %v", err)
+		}
+		if m, _ := payload.(map[string]any); m["saved"] != true {
+			t.Errorf("want saved=true, got %v", m["saved"])
+		}
+		// the uri rides along verbatim
+		if cmd, _ := (*last)["command"].(string); cmd != "music/item_by_uri" {
+			t.Fatalf("command: got %v", (*last)["command"])
+		}
+		args, _ := (*last)["args"].(map[string]any)
+		if args["uri"] != trackURI {
+			t.Errorf("item_by_uri uri: got %v want %v", args["uri"], trackURI)
+		}
+	})
+
+	t.Run("GET lookup failure degrades to not saved, never an error", func(t *testing.T) {
+		srv, _ := newMaContentFakeServer(t, nil) // even item_by_uri 500s
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+
+		payload, err := getSaved(p)
+		if err != nil {
+			t.Fatalf("GET saved must never error (heart stays unfilled instead): %v", err)
+		}
+		if m, _ := payload.(map[string]any); m["saved"] != false {
+			t.Errorf("want saved=false on lookup failure, got %v", m["saved"])
+		}
+	})
+
+	t.Run("POST true adds the currently playing track", func(t *testing.T) {
+		srv, last := newMaContentFakeServer(t, map[string]string{
+			"players/add_currently_playing_to_favorites": `null`,
+		})
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+		p.maActivePlayerId = "wiim_uuid:AABBCCDDEE01"
+
+		payload, err := setSaved(p, true)
+		if err != nil {
+			t.Fatalf("POST saved=true: %v", err)
+		}
+		if m, _ := payload.(map[string]any); m["saved"] != true {
+			t.Errorf("want saved=true, got %v", m["saved"])
+		}
+		if cmd, _ := (*last)["command"].(string); cmd != "players/add_currently_playing_to_favorites" {
+			t.Fatalf("command: got %v", (*last)["command"])
+		}
+		args, _ := (*last)["args"].(map[string]any)
+		if args["player_id"] != "wiim_uuid:AABBCCDDEE01" {
+			t.Errorf("player_id: got %v", args["player_id"])
+		}
+	})
+
+	t.Run("POST true with an MA command failure surfaces the error", func(t *testing.T) {
+		// add_currently_playing_to_favorites unrouted -> 500, the shape MA
+		// answers PlayerCommandFailed with (webserver maps it to 500).
+		srv, _ := newMaContentFakeServer(t, nil)
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+		p.maActivePlayerId = "wiim_uuid:AABBCCDDEE01"
+
+		if _, err := setSaved(p, true); err == nil {
+			t.Fatal("MA command failure must surface (UI reverts + toasts), not a silent success")
+		}
+	})
+
+	t.Run("POST true with no player selected is a client error", func(t *testing.T) {
+		srv, _ := newMaContentFakeServer(t, map[string]string{
+			"players/add_currently_playing_to_favorites": `null`,
+		})
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+		// no maActivePlayerId, no maDefaultDeviceId in the blob
+
+		if _, err := setSaved(p, true); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("no player selected must be ErrBadRequest (HTTP 400), got %v", err)
+		}
+	})
+
+	t.Run("POST false removes via the resolved library id", func(t *testing.T) {
+		srv, last := newMaContentFakeServer(t, map[string]string{
+			"music/item_by_uri":           `{"item_id":42,"provider":"library","name":"Glide","uri":"` + trackURI + `","media_type":"track","favorite":true}`,
+			"music/favorites/remove_item": `null`,
+		})
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+
+		payload, err := setSaved(p, false)
+		if err != nil {
+			t.Fatalf("POST saved=false: %v", err)
+		}
+		if m, _ := payload.(map[string]any); m["saved"] != false {
+			t.Errorf("want saved=false, got %v", m["saved"])
+		}
+		if cmd, _ := (*last)["command"].(string); cmd != "music/favorites/remove_item" {
+			t.Fatalf("command: got %v", (*last)["command"])
+		}
+		args, _ := (*last)["args"].(map[string]any)
+		if args["media_type"] != "track" {
+			t.Errorf("media_type: got %v want track", args["media_type"])
+		}
+		if args["library_item_id"] != float64(42) {
+			t.Errorf("library_item_id: got %v want 42", args["library_item_id"])
+		}
+	})
+
+	t.Run("POST false with a removal failure surfaces the error", func(t *testing.T) {
+		srv, _ := newMaContentFakeServer(t, map[string]string{
+			"music/item_by_uri": `{"item_id":42,"media_type":"track","favorite":true}`,
+			// remove_item unrouted -> 500
+		})
+		p := newMaTestPlayer(t, maTestSettings(srv.URL, "ma"))
+
+		if _, err := setSaved(p, false); err == nil {
+			t.Fatal("removal failure must surface (UI reverts + toasts), not a silent success")
+		}
+	})
+}
+
 // TestMaListPlaylistItems pins the GET /ma/playlist-items contract (issue
 // #138): playlist-ordered track cards with absolute position; entries
 // without a uri are skipped; empty list on failure.
@@ -2236,6 +2513,47 @@ func TestMaPreSessionContentServe(t *testing.T) {
 			t.Errorf("503 body: %+v", got)
 		}
 	})
+}
+
+// TestMaPreSessionFavoritesPinned pins the PRE-SESSION serve point of the
+// favorites-first pin: GET /ma/playlists served before the player session
+// exists must return "All favorited tracks" at index 0 even when the
+// browse order carries it second.
+func TestMaPreSessionFavoritesPinned(t *testing.T) {
+	t.Parallel()
+
+	const browse = `[
+  {"item_id":"70","provider":"library","name":"A-list","uri":"library://playlist/70","media_type":"playlist"},
+  {"item_id":"1","provider":"library","name":"All favorited tracks","uri":"library://playlist/1","media_type":"playlist"}
+]`
+	masrv, _ := newMaRecordingServer(t, map[string]string{
+		"music/browse@root":                          maTestBrowseRoot,
+		"music/browse@builtin://playlists":           "[]",
+		"music/browse@spotify--yofvZfhZ://playlists": browse,
+	})
+
+	stub := &maBlobSettings{blob: maTestSettings(masrv.URL, "ma")}
+	srv, base := newTestApiServer(t)
+	srv.SetSettingsHandler(stub) // playerReady stays false: pre-session path
+
+	resp, err := testClient.Get(base + "/ma/playlists")
+	if err != nil {
+		t.Fatalf("GET /ma/playlists: %v", err)
+	}
+	defer resp.Body.Close()
+	var got struct {
+		Playlists []MaPlaylist `json:"playlists"`
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("decoding body (%d bytes): %v", len(b), err)
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d, want 200 pre-session", resp.StatusCode)
+	}
+	if len(got.Playlists) != 2 || got.Playlists[0].ItemID != "1" || got.Playlists[1].ItemID != "70" {
+		t.Errorf("playlists: %+v", got.Playlists)
+	}
 }
 
 // maTestQueueItemsJSON is the live 2.10.7 player_queues/items shape for a

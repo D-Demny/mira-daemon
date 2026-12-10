@@ -102,6 +102,40 @@ func maApplyRecentPlaylistOrder(ctx context.Context, log librespot.Logger, clien
 	return append(sorted, rest...)
 }
 
+// maFavoritesPlaylistName is the display name MA gives its built-in
+// "All favorited tracks" playlist. It is a hardcoded literal in MA 2.10.7
+// (providers/builtin/constants.py BUILTIN_PLAYLISTS), NOT a localized
+// string, so it is stable across installations and locales.
+const maFavoritesPlaylistName = "All favorited tracks"
+
+// maPinFavoritesFirst moves MA's built-in "All favorited tracks" playlist to
+// position 1 (index 0) of a served playlist list, keeping the relative
+// order of every other entry. Match anchors, in order of trust: the display
+// name (primary - stable per maFavoritesPlaylistName), then the known
+// built-in library URI + item_id from the live 2.10.7 capture
+// ("library://playlist/1" / item_id "1") as a fallback for installs where
+// the name differs. No match - or already first - returns the list
+// unchanged. The result is a FRESH slice whenever a pin happens: callers
+// pass the warm-cache slice, which must stay in canonical browse order.
+func maPinFavoritesFirst(playlists []MaPlaylist) []MaPlaylist {
+	idx := -1
+	for i := range playlists {
+		if playlists[i].Name == maFavoritesPlaylistName ||
+			(playlists[i].URI == "library://playlist/1" && playlists[i].ItemID == "1") {
+			idx = i
+			break
+		}
+	}
+	if idx <= 0 {
+		return playlists
+	}
+	out := make([]MaPlaylist, 0, len(playlists))
+	out = append(out, playlists[idx])
+	out = append(out, playlists[:idx]...)
+	out = append(out, playlists[idx+1:]...)
+	return out
+}
+
 // maMapDevices maps MA's players/all response to the /ma/devices contract
 // shape, adding one synthetic native-group entry per multi-member master
 // (issue #138: selecting it resolves to the master whose WiiM firmware
